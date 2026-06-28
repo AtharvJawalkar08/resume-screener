@@ -5,3 +5,6 @@ pydantic>=2.6.0
 sentence-transformers>=2.6.0
 faiss-cpu>=1.8.0
 scikit-learn>=1.4.0
+streamlit>=1.32.0
+plotly>=5.20.0
+pandas>=2.2.0
