@@ -27,6 +27,14 @@ from src.preprocess import clean_text
 from src.embeddings import embed_text, embed_batch
 from src.vector_index import ResumeVectorIndex
 from src.skills_data import extract_skills_from_text
+from src.scoring import score_resume
+from src.rag_assistant import (
+    build_context_block,
+    generate_advice,
+    check_groundedness,
+    OllamaConnectionError,
+    AdviceGenerationError,
+)
 
 app = FastAPI(
     title="AI Resume Screener API",
@@ -51,6 +59,51 @@ class ScreenResponse(BaseModel):
 
 MAX_RESUMES = 20
 ALLOWED_EXTENSIONS = {".pdf", ".docx"}
+
+# --- RAG Career Advisor: in-memory cache ---
+# Keyed by filename -> cleaned resume text, populated whenever /screen runs.
+# This lets /advise look up resume text by filename instead of requiring
+# the resume file to be re-uploaded for every advice request.
+#
+# Known limitation (documented for portfolio/README purposes): this is
+# process-local, in-memory state. It resets on server restart and isn't
+# safe for multiple concurrent users sharing one server -- both are fine
+# for a local single-user demo, but would need a real store (Redis, a
+# database, or a session-scoped cache) in a production deployment.
+_resume_text_cache: dict[str, str] = {}
+
+
+class SkillGap(BaseModel):
+    skill: str
+    why_it_matters: str
+    how_to_address: str
+
+
+class InterviewQuestion(BaseModel):
+    question: str
+    related_skill: str
+    purpose: str
+
+
+class ResumeSuggestion(BaseModel):
+    area: str
+    suggestion: str
+    rationale: str
+
+
+class GapAnalysis(BaseModel):
+    summary: str
+    missing_skill_gaps: list[SkillGap]
+
+
+class AdviseResponse(BaseModel):
+    filename: str
+    match_score: float
+    gap_analysis: GapAnalysis
+    interview_questions: list[InterviewQuestion]
+    resume_suggestions: list[ResumeSuggestion]
+    is_grounded: bool
+    unverified_skills: list[str]
 
 
 @app.get("/")
@@ -114,6 +167,11 @@ async def screen_resumes(
             detail="None of the uploaded files could be read as valid resumes.",
         )
 
+    # Cache cleaned resume text by filename so /advise can retrieve it
+    # later without requiring the resume file to be re-uploaded.
+    for filename, cleaned in zip(filenames, cleaned_texts):
+        _resume_text_cache[filename] = cleaned
+
     # --- Score using the same engine as the Streamlit app ---
     jd_clean = clean_text(job_description)
     jd_embedding = embed_text(jd_clean)
@@ -145,3 +203,53 @@ async def screen_resumes(
         ))
 
     return ScreenResponse(results=results, skipped_files=skipped)
+
+
+@app.post("/advise", response_model=AdviseResponse)
+async def advise(
+    filename: str = Form(..., description="Filename of a resume previously screened via /screen"),
+    job_description: str = Form(..., description="Job description text -- should match what was used for scoring"),
+):
+    """
+    Generate AI career advice (gap analysis, interview questions, resume
+    rewrite suggestions) for a previously-screened resume.
+
+    Requires /screen to have been called first for this resume in the
+    current server session -- resume text is looked up from the
+    in-memory cache by filename rather than re-uploaded here.
+    """
+    if not job_description or not job_description.strip():
+        raise HTTPException(status_code=400, detail="job_description cannot be empty.")
+
+    resume_text = _resume_text_cache.get(filename)
+    if resume_text is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"No cached resume text found for '{filename}'. "
+                "Call /screen with this resume first, then request advice."
+            ),
+        )
+
+    jd_clean = clean_text(job_description)
+    match_result = score_resume(jd_clean, resume_text, filename)
+    context = build_context_block(match_result, jd_clean, resume_text)
+
+    try:
+        advice_dict = generate_advice(context)
+    except OllamaConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except AdviceGenerationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    groundedness = check_groundedness(context, advice_dict)
+
+    return AdviseResponse(
+        filename=filename,
+        match_score=match_result.final_score,
+        gap_analysis=advice_dict["gap_analysis"],
+        interview_questions=advice_dict["interview_questions"],
+        resume_suggestions=advice_dict["resume_suggestions"],
+        is_grounded=groundedness.is_grounded,
+        unverified_skills=groundedness.unverified_skills,
+    )
