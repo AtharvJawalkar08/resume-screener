@@ -139,3 +139,46 @@ Adding the RAG layer reinforced the same lesson from a different angle: an LLM f
 ## License
 
 MIT
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Input
+        JD[Job Description]
+        R1[Resume PDF/DOCX]
+    end
+
+    JD --> Parse[parser.py]
+    R1 --> Parse
+    Parse --> Clean[preprocess.py]
+    Clean --> Embed[embeddings.py<br/>all-MiniLM-L6-v2]
+    Embed --> Index[vector_index.py<br/>FAISS]
+    Index --> Score[scoring.py<br/>70% semantic + 30% keyword]
+
+    Score --> UI1[Streamlit dashboard]
+    Score --> UI2[FastAPI /screen]
+
+    Score -->|matched/missing skills| RAG[rag_assistant.py]
+    RAG --> LLM[Ollama · Llama 3.1 8B]
+    LLM --> Ground[Groundedness check]
+    Ground -->|verified| Advisor[AI Career Advisor tab]
+    Ground -->|flagged| Advisor
+```
+
+## Key metrics
+
+| Metric | Value |
+|---|---|
+| Embedding model | `all-MiniLM-L6-v2` (384-dim) |
+| Scoring weights | 70% semantic similarity, 30% keyword overlap |
+| Groundedness check | Every LLM-generated skill claim verified against `scoring.py`'s matched/missing skill lists |
+| Caught in testing | 1 unverified claim (`SQL` inferred from a `PostgreSQL` requirement) flagged automatically before reaching the user |
+
+*(No formal precision/recall eval exists yet for the ranking itself — see below.)*
+
+## What I'd improve with more time
+
+- **Evaluate the ranking, not just the pipeline.** Right now there's no labeled dataset of "this resume should/shouldn't rank highly for this JD," so I can't report precision@k or measure whether the 70/30 semantic/keyword weighting is actually optimal versus arbitrary. I'd build a small labeled eval set and tune the weights against it.
+- **Persist the resume-text cache.** The `/advise` endpoint's cache is in-memory and process-local by design (noted above) — swapping in Redis or a database would make this deployable as a real multi-user service instead of a single-session demo.
+- **Expand the groundedness check beyond skills.** It currently verifies skill names but not, say, years-of-experience claims or seniority-level inferences the LLM might make in rewrite suggestions.
+- **Add automated regression tests for the RAG layer.** `smoke_test_rag.py` exists but a real eval harness (e.g., a small set of JD/resume pairs with known-good gap analyses) would catch prompt-drift when the underlying model or prompt template changes.
